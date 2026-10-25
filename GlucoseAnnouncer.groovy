@@ -246,13 +246,13 @@ private void announce(Map opts = [:]) {
     // Consume the dry-run flag here so it cannot leak into a later press.
     boolean dry = (state.dryRun == true)
     state.dryRun = false
-    state.dry = dry
     Long last = state.lastFire as Long
     if (last && (now() - last) < DEBOUNCE_MS) {
         logDebug "announce: debounced (last fired ${now() - last}ms ago)"
         scheduleAutoOff()
         return
     }
+    state.dry = dry
     state.lastFire = now()
     state.attempt = 1
     state.opts = opts ?: [:]
@@ -599,6 +599,10 @@ void verifyPlayback() {
             needResend[id] = true
         } else if (needResend[id]) {
             log.warn "Glucose Announcer: ${dev.displayName} is reachable again - sending the announcement"
+            // A previous clip's restore must not run while this newly dispatched clip is playing,
+            // including the wait for MEDIA_STATUS and any repeated duration probes.
+            unschedule("restoreVolumes")
+            state.durationProbes = 0
             sendTrack(dev, state.lastTrack as String, state.lastVol as Integer)
             needResend.remove(id)
             if (state.volSnapshot) runIn(4, "planVolumeRestore", [overwrite: true])
@@ -625,9 +629,14 @@ void verifyPlayback() {
         String names = targets.findAll { needResend.containsKey(it.id.toString()) }*.displayName.join(", ")
         log.error "Glucose Announcer: ${names} still unreachable after ${VERIFY_DEADLINE_MS / 1000}s"
         state.lastResult = "failed: ${names} unreachable"
+        // Abandon only targets whose queued audio was dropped. Other speakers may have just
+        // reconnected and still own a snapshot and a pending restore for their new clip.
+        Map snap = (state.volSnapshot ?: [:]) as Map
+        needResend.keySet().each { snap.remove(it) }
+        if (snap) state.volSnapshot = snap
+        else state.remove("volSnapshot")
         state.needResend = [:]
         state.verifyDeadline = 0
-        state.remove("volSnapshot")
         return
     }
     runIn(5, "verifyPlayback", [overwrite: true])
@@ -636,6 +645,7 @@ void verifyPlayback() {
 // The clip length is only known once the speaker reports MEDIA_STATUS back, so wait a beat,
 // read the real duration off the device, then put the volume back just after it finishes.
 void planVolumeRestore() {
+    unschedule("restoreVolumes")
     BigDecimal maxDur = 0
     settings.speakers?.each { dev ->
         if (state.volSnapshot?.containsKey(dev.id.toString())) {
